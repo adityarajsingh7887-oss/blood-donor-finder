@@ -7,13 +7,16 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
 import java.io.IOException;
-import java.io.PrintWriter;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 
 /**
- * Handles POST requests from register.html to save a new blood donor into MySQL.
+ * Controller servlet for POST /register.
+ * Validates donor details (including age 18-65 and 10-digit phone),
+ * handles duplicate phone errors gracefully, and redirects with a status message.
  */
 @WebServlet("/register")
 public class RegisterDonorServlet extends HttpServlet {
@@ -23,153 +26,85 @@ public class RegisterDonorServlet extends HttpServlet {
             throws ServletException, IOException {
 
         request.setCharacterEncoding("UTF-8");
-        response.setContentType("text/html; charset=UTF-8");
 
         String name = trimOrEmpty(request.getParameter("name"));
         String bloodGroup = trimOrEmpty(request.getParameter("blood_group"));
+        String ageParam = trimOrEmpty(request.getParameter("age"));
         String city = trimOrEmpty(request.getParameter("city"));
         String phone = trimOrEmpty(request.getParameter("phone"));
+        boolean isAvailable = request.getParameter("is_available") != null;
 
-        try (PrintWriter out = response.getWriter()) {
+        // Basic required checks
+        if (name.isEmpty() || bloodGroup.isEmpty() || ageParam.isEmpty()
+                || city.isEmpty() || phone.isEmpty()) {
+            redirectWithError(request, response, "All required fields must be filled out.");
+            return;
+        }
 
-            // Server-side validation
-            if (name.isEmpty() || bloodGroup.isEmpty() || city.isEmpty() || phone.isEmpty()) {
-                renderMessage(out, false, "Registration Failed",
-                        "All fields are required. Please complete the form and try again.",
-                        null, null, null, null);
-                return;
+        if (name.length() > 100 || bloodGroup.length() > 5 || city.length() > 50) {
+            redirectWithError(request, response, "One or more fields exceed the maximum allowed length.");
+            return;
+        }
+
+        // Validate age (18 to 65)
+        int age;
+        try {
+            age = Integer.parseInt(ageParam);
+        } catch (NumberFormatException e) {
+            redirectWithError(request, response, "Age must be a valid number.");
+            return;
+        }
+        if (age < 18 || age > 65) {
+            redirectWithError(request, response, "Donor age must be between 18 and 65 years.");
+            return;
+        }
+
+        // Validate 10-digit phone number
+        if (!phone.matches("\\d{10}")) {
+            redirectWithError(request, response, "Please enter a valid 10-digit phone number (digits only).");
+            return;
+        }
+
+        String sql = "INSERT INTO donors (name, blood_group, age, city, phone, is_available) "
+                   + "VALUES (?, ?, ?, ?, ?, ?)";
+
+        try (Connection conn = DBConnection.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+
+            ps.setString(1, name);
+            ps.setString(2, bloodGroup);
+            ps.setInt(3, age);
+            ps.setString(4, city);
+            ps.setString(5, phone);
+            ps.setBoolean(6, isAvailable);
+
+            int rowsInserted = ps.executeUpdate();
+            if (rowsInserted > 0) {
+                response.sendRedirect(request.getContextPath() + "/all?registered=1");
+            } else {
+                redirectWithError(request, response, "Could not save donor details. Please try again.");
             }
 
-            if (name.length() > 100 || bloodGroup.length() > 5 || city.length() > 50) {
-                renderMessage(out, false, "Registration Failed",
-                        "One or more fields exceed the maximum allowed length.",
-                        null, null, null, null);
-                return;
-            }
-
-            if (!phone.matches("\\d{10}")) {
-                renderMessage(out, false, "Invalid Phone Number",
-                        "Please enter a valid 10-digit phone number (digits only).",
-                        null, null, null, null);
-                return;
-            }
-
-            String sql = "INSERT INTO donors (name, blood_group, city, phone) VALUES (?, ?, ?, ?)";
-
-            // try-with-resources automatically closes Connection and PreparedStatement
-            try (Connection conn = DBConnection.getConnection();
-                 PreparedStatement ps = conn.prepareStatement(sql)) {
-
-                ps.setString(1, name);
-                ps.setString(2, bloodGroup);
-                ps.setString(3, city);
-                ps.setString(4, phone);
-
-                int rowsInserted = ps.executeUpdate();
-
-                if (rowsInserted > 0) {
-                    renderMessage(out, true, "Donor Registered Successfully",
-                            "Thank you for registering! Your profile is now live in the directory.",
-                            name, bloodGroup, city, phone);
-                } else {
-                    renderMessage(out, false, "Registration Failed",
-                            "Could not save your details. Please try again.",
-                            null, null, null, null);
-                }
-
-            } catch (SQLException e) {
+        } catch (SQLException e) {
+            // MySQL duplicate entry error code is 1062 (SQLState 23000)
+            if (e.getErrorCode() == 1062 || "23000".equals(e.getSQLState())) {
+                redirectWithError(request, response,
+                        "A donor with phone number " + phone + " is already registered.");
+            } else {
                 getServletContext().log("Database error in RegisterDonorServlet", e);
-                renderMessage(out, false, "Database Error",
-                        "Unable to save donor details right now. Please check your MySQL connection and try again.",
-                        null, null, null, null);
+                redirectWithError(request, response,
+                        "Database error while saving donor details. Please check your MySQL connection.");
             }
         }
     }
 
-    /**
-     * Writes a modern HTML status page with the sticky navbar and action buttons.
-     */
-    private void renderMessage(PrintWriter out, boolean success, String heading, String message,
-                               String name, String bloodGroup, String city, String phone) {
-        String statusClass = success ? "alert-success" : "alert-error";
-
-        out.println("<!DOCTYPE html>");
-        out.println("<html lang=\"en\">");
-        out.println("<head>");
-        out.println("    <meta charset=\"UTF-8\">");
-        out.println("    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">");
-        out.println("    <title>" + escapeHtml(heading) + " - Blood Donor Finder</title>");
-        out.println("    <link rel=\"stylesheet\" href=\"style.css\">");
-        out.println("</head>");
-        out.println("<body>");
-        out.println("    <nav class=\"navbar\">");
-        out.println("        <div class=\"nav-inner\">");
-        out.println("            <a href=\"index.html\" class=\"nav-brand\">");
-        out.println("                <span class=\"nav-logo\" aria-hidden=\"true\">");
-        out.println("                    <svg width=\"20\" height=\"20\" viewBox=\"0 0 24 24\" fill=\"currentColor\">");
-        out.println("                        <path d=\"M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z\"/>");
-        out.println("                    </svg>");
-        out.println("                </span>");
-        out.println("                <span class=\"nav-brand-text\">Blood<span>Finder</span></span>");
-        out.println("            </a>");
-        out.println("            <div class=\"nav-links\">");
-        out.println("                <a href=\"index.html\" class=\"nav-link\">Find Donors</a>");
-        out.println("                <a href=\"register.html\" class=\"nav-link active\">Register Donor</a>");
-        out.println("                <a href=\"all\" class=\"nav-link\">View All Donors</a>");
-        out.println("            </div>");
-        out.println("        </div>");
-        out.println("    </nav>");
-
-        out.println("    <main class=\"page-main\">");
-        out.println("        <section class=\"card card-centered\">");
-        out.println("            <div class=\"alert " + statusClass + "\">");
-        out.println("                <h2>" + escapeHtml(heading) + "</h2>");
-        out.println("                <p>" + escapeHtml(message) + "</p>");
-        out.println("            </div>");
-
-        if (success && name != null) {
-            out.println("            <div class=\"summary-box\">");
-            out.println("                <p><strong>Name:</strong> " + escapeHtml(name) + "</p>");
-            out.println("                <p><strong>Blood Group:</strong> <span class=\"" + getBadgeClass(bloodGroup) + "\">" + escapeHtml(bloodGroup) + "</span></p>");
-            out.println("                <p><strong>City:</strong> " + escapeHtml(city) + "</p>");
-            out.println("                <p><strong>Phone:</strong> " + escapeHtml(phone) + "</p>");
-            out.println("            </div>");
-        }
-
-        out.println("            <div class=\"btn-group\">");
-        out.println("                <a href=\"all\" class=\"btn btn-primary\">View All Donors</a>");
-        out.println("                <a href=\"index.html\" class=\"btn btn-secondary\">Find Donors</a>");
-        out.println("                <a href=\"register.html\" class=\"btn btn-secondary\">Register Another</a>");
-        out.println("            </div>");
-        out.println("        </section>");
-        out.println("    </main>");
-
-        out.println("    <footer class=\"site-footer\">");
-        out.println("        <p>Blood Donor Finder Directory &bull; Built with Jakarta Servlets, JDBC &amp; MySQL</p>");
-        out.println("    </footer>");
-        out.println("</body>");
-        out.println("</html>");
-    }
-
-    private String getBadgeClass(String bloodGroup) {
-        if (bloodGroup == null) return "blood-badge";
-        if (bloodGroup.startsWith("AB")) return "blood-badge badge-ab";
-        if (bloodGroup.startsWith("A")) return "blood-badge badge-a";
-        if (bloodGroup.startsWith("B")) return "blood-badge badge-b";
-        if (bloodGroup.startsWith("O")) return "blood-badge badge-o";
-        return "blood-badge";
+    private void redirectWithError(HttpServletRequest request, HttpServletResponse response, String message)
+            throws IOException {
+        String encoded = URLEncoder.encode(message, StandardCharsets.UTF_8);
+        response.sendRedirect(request.getContextPath() + "/register.html?error=" + encoded);
     }
 
     private String trimOrEmpty(String value) {
         return value == null ? "" : value.trim();
-    }
-
-    private String escapeHtml(String value) {
-        if (value == null) return "";
-        return value.replace("&", "&amp;")
-                    .replace("<", "&lt;")
-                    .replace(">", "&gt;")
-                    .replace("\"", "&quot;")
-                    .replace("'", "&#39;");
     }
 }
